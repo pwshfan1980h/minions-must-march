@@ -1,25 +1,27 @@
 # Minions Must March
 
-A Godot 4 Lemmings-inspired puzzle game about little lanky skeleton minions doing unsafe civil engineering in crumbling crypts.
+A Godot 4 Lemmings-inspired pixel-art puzzle game about little lanky skeleton minions doing unsafe civil engineering in crumbling dungeons.
 
 ## Current Status
 
-Playable 12-level campaign:
+Playable 12-level campaign, rebuilt as crisp pixel art (640x360, integer-scaled):
 
-- Four assignable skills: Block, Build, Dig, and Featherfall
-- Multi-tier crypt and Ash Catacombs puzzles with crumbling terrain and Styx hazards
-- Campaign map, rescue scoring/progress, pause-and-inspect mode, and 1×–3× march speed
-- Procedural skeleton animation, terrain art, atmosphere, particles, and sound feedback
-- Headless feature, skill-activation, audio, and full-campaign configuration checks
-- Web export preset for browser testing
+- Destructible bitmap terrain: dig through stone, build gold bone staircases, crumbling ledges, undiggable iron plate
+- Four Lemmings-style skills: Block, Build (12 bricks, climbs as it lays), Dig (straight down until steel or air) and Featherfall (a permanent bone-feather float)
+- Dungeon chambers over two hazards: the Styx and the miasma bog
+- Deterministic 30Hz simulation with pause-and-assign and 1x-3x fast-forward
+- Forgiving cursor: it snaps to the best skeleton under it for the chosen skill and labels what you're pointing at
+- Lemmings-style bottom bar with skill tiles and a live minimap, level intro, result card and chamber select
+- Sound feedback, captions, reduced motion and high contrast options
+- Headless mechanics, campaign and solution-replay checks, plus an input-driven playtest bot
 
 ## Controls
 
-- Click the spawn portal to begin; choose a skill and click a skeleton to assign it
-- `1`–`4`: select Block, Build, Dig, or Featherfall
-- `A`/`D`, arrows, or mouse wheel: pan the chamber
-- `F`: cycle march speed; `Space`: pause and inspect; `R`: restart
-- `F4`: open the chamber map
+- Pick a skill (click a tile or press `1`-`4`: Block, Build, Dig, Featherfall), then click a skeleton
+- Clicking a blocker with Block selected releases it
+- Pan: move the mouse to the screen edge, drag with right/middle mouse, `A`/`D` or arrows, mouse wheel, or click the minimap
+- `Space`: pause (you can still assign skills while paused); `F`: cycle 1x/2x/3x speed; `R`: restart
+- `Esc`: menu (sound, accessibility, chambers); `F4`: chamber select
 
 ## Open in Godot
 
@@ -29,9 +31,15 @@ Run the automated checks with:
 
 ```bash
 python3 scripts/tools/headless_feature_checks.py
+godot --headless --path . -s tests/mechanics_check.gd
 godot --headless --path . -s tests/campaign_smoke_check.gd
-godot --headless --path . -s tests/builder_activation_check.gd
-godot --headless --path . -s tests/digger_activation_check.gd
+godot --headless --path . -s tests/level_solutions_check.gd
+```
+
+Watch the playtest bot beat a level with real mouse input (screenshots land in `tmp/bot`):
+
+```bash
+MMM_LEVEL=12 godot --path . -s scripts/tools/playtest_bot.gd
 ```
 
 ## Web Export

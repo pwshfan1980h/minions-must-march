@@ -1,427 +1,160 @@
 extends CanvasLayer
 
+# The whole pixel HUD, custom-drawn at the 640x360 logical resolution:
+#   - a one-line status strip across the top
+#   - the classic bottom bar: four skill tiles, pause / fast-forward / restart /
+#     menu tiles and a live minimap
+#   - the cursor, which snaps to the best skeleton under it
+#   - the level intro banner, result card, menu and chamber list
+# It also owns all pointer input, so selection behaves the same everywhere.
+
 const LevelState := preload("res://scripts/core/level_state.gd")
+const Pal := preload("res://scripts/art/palette.gd")
+const PixelFont := preload("res://scripts/art/pixel_font.gd")
+const SpriteAtlas := preload("res://scripts/art/sprite_atlas.gd")
+const LevelController := preload("res://scripts/core/level_controller.gd")
+const Skeleton := preload("res://scripts/minions/skeleton.gd")
 
 signal restart_requested
+signal next_requested
 signal job_selected(job_id: String)
 signal level_selected(level_number: int)
 signal pause_toggled
 signal speed_requested(multiplier: float)
 signal audio_settings_changed(settings: Dictionary)
 signal accessibility_settings_changed(settings: Dictionary)
+signal camera_jump_requested(world_x: float)
+signal camera_drag_requested(dx: float)
 
-@onready var job_bar: Panel = $JobBar
-@onready var mission_label: Label = $JobBar/MissionLabel
-@onready var goal_label: Label = $JobBar/GoalLabel
-@onready var hint_label: Label = $JobBar/HintLabel
-@onready var objective_collapsed_label: Label = $JobBar/ObjectiveCollapsedLabel
-@onready var stats_panel: Panel = $StatsPanel
-@onready var score_label: Label = $StatsPanel/ScoreLabel
-@onready var stats_label: Label = $StatsPanel/StatsLabel
-@onready var rescue_progress: ProgressBar = $StatsPanel/RescueProgress
-@onready var level_list_toggle_button: Button = $LevelListToggleButton
-@onready var speed_button: Button = $SpeedButton
-@onready var settings_button: Button = $SettingsButton
-@onready var settings_panel: Panel = $SettingsPanel
-@onready var settings_title: Label = $SettingsPanel/SettingsTitle
-@onready var master_label: Label = $SettingsPanel/MasterLabel
-@onready var master_slider: HSlider = $SettingsPanel/MasterSlider
-@onready var sfx_label: Label = $SettingsPanel/SfxLabel
-@onready var sfx_slider: HSlider = $SettingsPanel/SfxSlider
-@onready var ambience_label: Label = $SettingsPanel/AmbienceLabel
-@onready var ambience_slider: HSlider = $SettingsPanel/AmbienceSlider
-@onready var mute_check: CheckButton = $SettingsPanel/MuteCheck
-@onready var range_label: Label = $SettingsPanel/RangeLabel
-@onready var range_option: OptionButton = $SettingsPanel/RangeOption
-@onready var accessibility_title: Label = $SettingsPanel/AccessibilityTitle
-@onready var high_contrast_check: CheckButton = $SettingsPanel/HighContrastCheck
-@onready var reduced_motion_check: CheckButton = $SettingsPanel/ReducedMotionCheck
-@onready var captions_check: CheckButton = $SettingsPanel/CaptionsCheck
-@onready var skill_dock: Panel = $SkillDock
-@onready var chamber_map: Panel = $ChamberMap
-@onready var chamber_title: Label = $ChamberMap/ChamberTitle
-@onready var campaign_track_label: Label = $ChamberMap/CampaignTrackLabel
-@onready var level_button_container: VBoxContainer = $ChamberMap/LevelButtonContainer
-@onready var event_log_label: Label = $EventLogLabel
-@onready var sound_caption_label: Label = $SoundCaptionLabel
-@onready var tutorial_popup: Panel = $TutorialPopup
-@onready var tutorial_skull_label: Label = $TutorialPopup/SkullLabel
-@onready var tutorial_title: Label = $TutorialPopup/TutorialTitle
-@onready var tutorial_text: Label = $TutorialPopup/TutorialText
-@onready var tutorial_ok_button: Button = $TutorialPopup/TutorialOkButton
-@onready var blocker_button: Button = $SkillDock/BlockerButton
-@onready var builder_button: Button = $SkillDock/BuilderButton
-@onready var digger_button: Button = $SkillDock/DiggerButton
-@onready var featherfall_button: Button = $SkillDock/FeatherfallButton
-@onready var result_backdrop: ColorRect = $ResultBackdrop
-@onready var result_card: Panel = $ResultCard
-@onready var result_label: Label = $ResultLabel
-@onready var inspect_label: Label = $InspectLabel
-@onready var perf_label: Label = $PerfLabel
-
-var selected_job := "builder"
-var blockers_remaining := 0
-var builders_remaining := 0
-var diggers_remaining := 0
-var featherfalls_remaining := 0
-var _last_stats: Dictionary = {}
-var _spooky_font: SystemFont
-var _perf_overlay_enabled := false
-var _perf_update_timer := 0.0
-var _event_lines: Array[String] = []
-var _objective_collapsed := false
-var _objective_collapse_pending := false
-var _objective_collapse_elapsed := 0.0
-var _last_level_number := -1
-var _march_speed := 1
-var _feedback_flash: ColorRect
-var _feedback_tween: Tween
-var _caption_tween: Tween
-var _rescue_tween: Tween
-var _result_tween: Tween
-var _audio_settings := {
-	"master_db": 0.0,
-	"sfx_db": 0.0,
-	"ambience_db": 0.0,
-	"muted": false,
-	"dynamic_range": "full",
-}
-var _last_rescued := 0
-var _accessibility_settings := {
-	"high_contrast": false,
-	"reduced_motion": false,
-	"sound_captions": false,
-}
+const SCREEN := Vector2(640, 360)
+const PLAY_H := 320
+const BAR_Y := 320
+const TILE := Vector2(34, 34)
+const UTIL_TILE := Vector2(22, 34)
+const MINIMAP := Rect2(262, 323, 374, 34)
+const JOBS := ["blocker", "builder", "digger", "featherfall"]
+const JOB_LABELS := {"blocker": "BLOCK", "builder": "BUILD", "digger": "DIG", "featherfall": "FEATHER"}
+const JOB_COLORS := {"blocker": Pal.BLOCK_COLOR, "builder": Pal.BUILD_COLOR, "digger": Pal.DIG_COLOR, "featherfall": Pal.FEATHER_COLOR}
+const JOB_STAT_KEYS := {"blocker": "blockers", "builder": "builders", "digger": "diggers", "featherfall": "featherfalls"}
+const JOB_ICONS := {"blocker": "block", "builder": "build", "digger": "dig", "featherfall": "float"}
 const SOUND_CAPTIONS := {
-	"builder_snap": "RIB BRIDGE SET",
+	"builder_snap": "BONE BRICK SET",
 	"blocker_brace": "BLOCKER BRACES",
 	"digger_crack": "STONE CRACKS",
 	"feather_chime": "FEATHERFALL CHIMES",
-	"styx_impact": "STYX SPLASH",
+	"styx_impact": "SPLASH",
 	"death_yelp_tall": "SKELETON CRIES OUT",
 	"death_yelp_wiry": "SKELETON CRIES OUT",
 	"death_yelp_stocky": "SKELETON CRIES OUT",
 	"exit_rescue": "SOUL RESCUED",
 	"level_success": "CRYPT CLEARED",
 	"level_fail": "MARCH FAILED",
-	"portal_whoosh": "PORTAL OPENS",
+	"portal_whoosh": "HATCH OPENS",
 	"crumble_warning": "STONE STRAINS",
 }
-static var tutorial_seen_this_session := false
+const VOLUME_STEPS := [0.0, -4.0, -9.0, -16.0]
 
-const COLOR_BONE := Color("f1eadb")
-const COLOR_MUTED_BONE := Color("cfc5b1")
-const COLOR_BUILD := Color("f0bd52")
-const COLOR_BLOCK := Color("e77b69")
-const COLOR_DIG := Color("d98945")
-const COLOR_FEATHER := Color("82d9eb")
-const COLOR_RESCUE := Color("8ce3c5")
+var level_controller: Node
+var minion_root: Node
+var terrain: Node
+var camera: Camera2D
+
+var _canvas: Control
+var _stats := {}
+var _time := 0.0
+var _mouse := Vector2(-100, -100)
+var _mouse_dir := 0
+var _hover := {}
+var _hover_tile := ""
+var _speed := 1
+var _paused := false
+var _mode := "play"  # play | menu | levels | result
+var _result_success := false
+var _result_stats := {}
+var _intro_time := 6.0
+var _invalid_marks: Array[Vector3] = []  # x, y, born
+var _tile_pulse := {}
+var _captions: Array[Dictionary] = []
+var _minimap_tex: ImageTexture
+var _minimap_rev := -1
+var _minimap_timer := 0.0
+var _drag_button := 0
+var _drag_last := Vector2.ZERO
+var _minimap_drag := false
+var _menu_rows: Array[Dictionary] = []
+var _progress := {}
+var _audio_settings := {"master_db": 0.0, "sfx_db": 0.0, "ambience_db": 0.0, "muted": false, "dynamic_range": "full"}
+var _accessibility_settings := {"high_contrast": false, "reduced_motion": false, "sound_captions": false}
 
 func _ready() -> void:
-	print("GameUI ready")
-	result_label.hide()
-	result_card.hide()
-	result_backdrop.hide()
-	inspect_label.hide()
-	perf_label.hide()
-	_spooky_font = _make_spooky_font()
-	_build_feedback_flash()
-	_apply_visual_style()
-	blocker_button.pressed.connect(_select_blocker)
-	builder_button.pressed.connect(_select_builder)
-	digger_button.pressed.connect(_select_digger)
-	featherfall_button.pressed.connect(_select_featherfall)
-	level_list_toggle_button.pressed.connect(_toggle_level_list)
-	speed_button.pressed.connect(_cycle_march_speed)
-	settings_button.pressed.connect(_toggle_audio_settings)
-	tutorial_ok_button.pressed.connect(_dismiss_tutorial_popup)
-	_configure_audio_settings()
-	if tutorial_seen_this_session:
-		tutorial_popup.hide()
-	else:
-		tutorial_popup.show()
-		tutorial_seen_this_session = true
-	chamber_map.hide()
-	settings_panel.hide()
-	_populate_chamber_map()
-	_update_event_log()
-	_update_job_buttons()
-	_expand_objective_then_collapse()
+	layer = 10
+	process_mode = Node.PROCESS_MODE_ALWAYS
+	_canvas = Control.new()
+	_canvas.name = "HudCanvas"
+	_canvas.size = SCREEN
+	_canvas.mouse_filter = Control.MOUSE_FILTER_STOP
+	_canvas.texture_filter = CanvasItem.TEXTURE_FILTER_NEAREST
+	add_child(_canvas)
+	_canvas.draw.connect(_draw_hud)
+	_canvas.gui_input.connect(_on_gui_input)
+	_canvas.mouse_exited.connect(func() -> void: _mouse = Vector2(-100, -100))
+	_load_settings()
+	_progress = LevelController.load_progress()
+	if DisplayServer.get_name() != "headless":
+		Input.mouse_mode = Input.MOUSE_MODE_HIDDEN
+
+func setup(controller: Node, cam: Camera2D) -> void:
+	level_controller = controller
+	minion_root = controller.minion_root
+	terrain = controller.terrain_root
+	camera = cam
+
+func _exit_tree() -> void:
+	if DisplayServer.get_name() != "headless":
+		Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
+
+# -------------------------------------------------------------- API used by GameRoot --
 
 func update_stats(stats: Dictionary) -> void:
-	_last_stats = stats
-	var level_number := int(stats.get("level_number", LevelState.current_level))
-	if level_number != _last_level_number:
-		_last_level_number = level_number
-		_expand_objective_then_collapse()
-	selected_job = stats.get("selected_job", selected_job)
-	blockers_remaining = stats.get("blockers", 0)
-	builders_remaining = stats.get("builders", 0)
-	diggers_remaining = stats.get("diggers", 0)
-	featherfalls_remaining = stats.get("featherfalls", 0)
+	_stats = stats
 
-	mission_label.text = String(stats.get("level_name", "Bone Bridge")).to_upper()
-	objective_collapsed_label.text = "OBJ ▸ " + String(stats.get("level_name", "Bone Bridge")).to_upper()
-	goal_label.text = "☠ %s" % _objective_summary(stats)
-	score_label.text = "SCORE\n%04d" % stats.get("score", 0)
-	stats_label.text = "SPN %d/%d\nSAV %d/%d  LOST %d" % [
-		stats.get("spawned", 0),
-		stats.get("total", 0),
-		stats.get("rescued", 0),
-		stats.get("required", 0),
-		stats.get("lost", 0),
-	]
-	rescue_progress.max_value = maxi(1, int(stats.get("required", 1)))
-	var rescued := int(stats.get("rescued", 0))
-	if _rescue_tween != null:
-		_rescue_tween.kill()
-	_rescue_tween = create_tween()
-	if bool(_accessibility_settings["reduced_motion"]):
-		rescue_progress.value = rescued
-	else:
-		_rescue_tween.tween_property(rescue_progress, "value", float(rescued), 0.24).set_trans(Tween.TRANS_QUAD).set_ease(Tween.EASE_OUT)
-		if rescued > _last_rescued:
-			rescue_progress.modulate = COLOR_RESCUE.lightened(0.32)
-			_rescue_tween.parallel().tween_property(rescue_progress, "modulate", Color.WHITE, 0.38)
-	_last_rescued = rescued
-	rescue_progress.tooltip_text = "%d of %d required skeletons rescued" % [stats.get("rescued", 0), stats.get("required", 0)]
-
-	blocker_button.text = "1 [] BLOCK x%d" % blockers_remaining
-	builder_button.text = "2 // BUILD x%d" % builders_remaining
-	digger_button.text = "3 VV DIG   x%d" % diggers_remaining
-	featherfall_button.text = "4 ** FEATHER x%d" % featherfalls_remaining
-	hint_label.text = _build_hint_text(stats)
-	_update_job_buttons()
-	_update_perf_overlay(true)
-
-func _process(delta: float) -> void:
-	if _objective_collapse_pending:
-		_objective_collapse_elapsed += delta
-		if _objective_collapse_elapsed >= 4.0:
-			_objective_collapse_pending = false
-			_set_objective_collapsed(true)
-	if not _perf_overlay_enabled:
-		return
-	_perf_update_timer += delta
-	if _perf_update_timer < 0.25:
-		return
-	_perf_update_timer = 0.0
-	_update_perf_overlay()
-
-func _expand_objective_then_collapse() -> void:
-	# Objective appears full-size whenever a level loads, then collapses into a
-	# small upper-left marker so the playfield is not covered during the puzzle.
-	_set_objective_collapsed(false)
-	_objective_collapse_elapsed = 0.0
-	_objective_collapse_pending = true
-
-func _set_objective_collapsed(collapsed: bool) -> void:
-	_objective_collapsed = collapsed
-	objective_collapsed_label.visible = collapsed
-	mission_label.visible = not collapsed
-	goal_label.visible = not collapsed
-	hint_label.visible = not collapsed
-	if collapsed:
-		job_bar.offset_right = job_bar.offset_left + 252.0
-		job_bar.offset_bottom = job_bar.offset_top + 30.0
-	else:
-		job_bar.offset_right = job_bar.offset_left + 376.0
-		job_bar.offset_bottom = job_bar.offset_top + 108.0
+func show_level_finished(success: bool, stats: Dictionary) -> void:
+	_result_success = success
+	_result_stats = stats
+	_mode = "result"
+	if success:
+		_progress[int(stats.get("level_number", 1))] = int(stats.get("rescued", 0))
 
 func set_pause_inspect(paused: bool) -> void:
-	inspect_label.visible = paused
-	inspect_label.text = "PAUSED — inspect\nA/D or arrows pan  •  Space resumes"
+	_paused = paused
 
-func add_event_log(text: String) -> void:
-	_event_lines.push_front("• " + text)
-	while _event_lines.size() > 4:
-		_event_lines.pop_back()
-	_update_event_log()
+func add_event_log(_text: String) -> void:
+	pass
 
 func play_feedback(kind: String) -> void:
-	if bool(_accessibility_settings["reduced_motion"]):
-		return
-	var color := Color(1.0, 1.0, 1.0, 0.04)
-	var button: Button
-	match kind:
-		"builder":
-			color = Color(COLOR_BUILD, 0.065)
-			button = builder_button
-		"blocker":
-			color = Color(COLOR_BLOCK, 0.065)
-			button = blocker_button
-		"digger":
-			color = Color(COLOR_DIG, 0.075)
-			button = digger_button
-		"featherfall":
-			color = Color(COLOR_FEATHER, 0.075)
-			button = featherfall_button
-		"rescue":
-			color = Color(COLOR_RESCUE, 0.085)
-		"styx", "failure":
-			color = Color(0.82, 0.18, 0.10, 0.075)
-	if _feedback_tween != null:
-		_feedback_tween.kill()
-	_feedback_flash.color = color
-	_feedback_tween = create_tween()
-	_feedback_tween.tween_property(_feedback_flash, "color:a", 0.0, 0.34).set_trans(Tween.TRANS_SINE).set_ease(Tween.EASE_OUT)
-	if button != null and not button.disabled:
-		_pulse_button(button)
-
-func _build_feedback_flash() -> void:
-	_feedback_flash = ColorRect.new()
-	_feedback_flash.name = "FeedbackFlash"
-	_feedback_flash.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
-	_feedback_flash.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	_feedback_flash.color = Color(1.0, 1.0, 1.0, 0.0)
-	add_child(_feedback_flash)
-	move_child(_feedback_flash, 0)
-
-func _pulse_button(button: Button) -> void:
-	button.pivot_offset = button.size * 0.5
-	var tween := create_tween()
-	tween.tween_property(button, "scale", Vector2(1.045, 1.045), 0.08).set_trans(Tween.TRANS_BACK).set_ease(Tween.EASE_OUT)
-	tween.tween_property(button, "scale", Vector2.ONE, 0.13).set_trans(Tween.TRANS_SINE).set_ease(Tween.EASE_OUT)
+	if JOBS.has(kind):
+		_tile_pulse[kind] = 1.0
+	elif kind == "rescue":
+		_tile_pulse["in"] = 1.0
+	elif kind == "failure":
+		_tile_pulse["out"] = 1.0
 
 func show_sound_caption(sound_id: String, horizontal_offset: float) -> void:
 	if not bool(_accessibility_settings["sound_captions"]) or not SOUND_CAPTIONS.has(sound_id):
 		return
-	var direction := ""
-	if horizontal_offset < -120.0:
-		direction = "<  "
-	elif horizontal_offset > 120.0:
-		direction = "  >"
-	sound_caption_label.text = direction + String(SOUND_CAPTIONS[sound_id])
-	sound_caption_label.visible = true
-	sound_caption_label.modulate.a = 1.0
-	if _caption_tween != null:
-		_caption_tween.kill()
-	_caption_tween = create_tween()
-	_caption_tween.tween_interval(0.72)
-	_caption_tween.tween_property(sound_caption_label, "modulate:a", 0.0, 0.28)
-	_caption_tween.tween_callback(sound_caption_label.hide)
-
-func _update_event_log() -> void:
-	if _event_lines.is_empty():
-		event_log_label.text = "March log sleeps."
-	else:
-		event_log_label.text = "MARCH LOG\n" + "\n".join(_event_lines)
-
-func _objective_summary(stats: Dictionary) -> String:
-	var skills := []
-	if stats.get("blockers", 0) > 0:
-		skills.append("BLOCK x%d" % stats.get("blockers", 0))
-	if stats.get("builders", 0) > 0:
-		skills.append("BUILD x%d" % stats.get("builders", 0))
-	if stats.get("diggers", 0) > 0:
-		skills.append("DIG x%d" % stats.get("diggers", 0))
-	if stats.get("featherfalls", 0) > 0:
-		skills.append("FEATHER x%d" % stats.get("featherfalls", 0))
-	var skill_text := " / ".join(skills) if not skills.is_empty() else "none"
-	return "%s  •  Skills: %s" % [stats.get("goal_text", "Save the march"), skill_text]
-
-func _populate_chamber_map() -> void:
-	for child in level_button_container.get_children():
-		child.queue_free()
-	var track_nodes: Array[String] = []
-	for cfg in LevelState.all_levels():
-		var n := int(cfg.get("number", 0))
-		var biome := String(cfg.get("biome", "crypt"))
-		track_nodes.append("◆" if biome == "ash_catacombs" else "●")
-		var button := Button.new()
-		button.name = "LevelButton%02d" % n
-		button.focus_mode = Control.FOCUS_NONE
-		button.clip_text = true
-		button.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
-		button.custom_minimum_size = Vector2(0.0, 26.0)
-		var current := "▶" if n == int(_last_stats.get("level_number", LevelState.current_level)) else " "
-		var node := "◆" if biome == "ash_catacombs" else "●"
-		button.text = "%s%s L%02d %s" % [current, node, n, _campaign_button_name(String(cfg.get("name", "Chamber")))]
-		button.tooltip_text = "Campaign stop: %s\n%s" % [biome, String(cfg.get("hint", ""))]
-		button.pressed.connect(func() -> void: level_selected.emit(n))
-		_style_utility_button(button)
-		level_button_container.add_child(button)
-	campaign_track_label.text = "F4 closes  •  %d maps" % track_nodes.size()
-
-func _campaign_button_name(level_name: String) -> String:
-	# Keep campaign map names inside the visual box; full names remain in tooltips
-	# and the mission header. Text overrun is still enabled as a second guard.
-	const MAX_CAMPAIGN_NAME_CHARS := 18
-	if level_name.length() <= MAX_CAMPAIGN_NAME_CHARS:
-		return level_name
-	return level_name.substr(0, MAX_CAMPAIGN_NAME_CHARS - 1).rstrip(" ") + "…"
-
-func show_level_finished(success: bool, stats: Dictionary) -> void:
-	result_backdrop.show()
-	result_card.show()
-	result_label.show()
-	if success:
-		result_label.text = "=== CRYPT CLEARED ===\nSaved %d/%d  |  Score %04d\nThe march continues." % [stats.get("rescued", 0), stats.get("total", 0), stats.get("score", 0)]
-		result_label.add_theme_color_override("font_color", COLOR_RESCUE.lightened(0.20))
-		result_card.add_theme_stylebox_override("panel", _panel_box(Color(0.018, 0.055, 0.045, 0.97), Color(COLOR_RESCUE, 0.92), 2, 12))
-	else:
-		result_label.text = "=== MINIONS SQUANDERED ===\nSaved %d/%d — need %d  |  Score %04d\nR restarts the miserable march." % [
-			stats.get("rescued", 0), stats.get("total", 0), stats.get("required", 0), stats.get("score", 0)
-		]
-		result_label.add_theme_color_override("font_color", COLOR_BLOCK.lightened(0.20))
-		result_card.add_theme_stylebox_override("panel", _panel_box(Color(0.07, 0.018, 0.016, 0.97), Color(COLOR_BLOCK, 0.92), 2, 12))
-	_animate_result_card()
-
-func _animate_result_card() -> void:
-	result_card.pivot_offset = result_card.size * 0.5
-	result_label.pivot_offset = result_label.size * 0.5
-	if _result_tween != null:
-		_result_tween.kill()
-	if bool(_accessibility_settings["reduced_motion"]):
-		result_backdrop.color.a = 0.64
-		result_card.scale = Vector2.ONE
-		result_label.modulate.a = 1.0
-		return
-	result_backdrop.color.a = 0.0
-	result_card.scale = Vector2(0.84, 0.84)
-	result_label.modulate.a = 0.0
-	_result_tween = create_tween()
-	_result_tween.set_parallel(true)
-	_result_tween.tween_property(result_backdrop, "color:a", 0.64, 0.28)
-	_result_tween.tween_property(result_card, "scale", Vector2.ONE, 0.38).set_trans(Tween.TRANS_BACK).set_ease(Tween.EASE_OUT)
-	_result_tween.tween_property(result_label, "modulate:a", 1.0, 0.24).set_delay(0.10)
-
-func _unhandled_input(event: InputEvent) -> void:
-	if event is InputEventKey and event.pressed and not event.echo:
-		if event.keycode == KEY_R:
-			restart_requested.emit()
-		elif event.keycode == KEY_1:
-			_select_blocker()
-		elif event.keycode == KEY_2:
-			_select_builder()
-		elif event.keycode == KEY_3:
-			_select_digger()
-		elif event.keycode == KEY_4:
-			_select_featherfall()
-		elif event.keycode == KEY_SPACE:
-			pause_toggled.emit()
-		elif event.keycode == KEY_F4:
-			_toggle_level_list()
-		elif event.keycode == KEY_F2:
-			_toggle_audio_settings()
-		elif event.keycode == KEY_F:
-			_cycle_march_speed()
-
-func _dismiss_tutorial_popup() -> void:
-	tutorial_popup.hide()
-
-func _toggle_level_list() -> void:
-	chamber_map.visible = not chamber_map.visible
-	if chamber_map.visible:
-		settings_panel.hide()
-	level_list_toggle_button.text = "F4 CLOSE" if chamber_map.visible else "F4 LEVELS"
-
-func _toggle_audio_settings() -> void:
-	settings_panel.visible = not settings_panel.visible
-	if settings_panel.visible:
-		chamber_map.hide()
-		level_list_toggle_button.text = "F4 LEVELS"
-	settings_button.text = "F2 CLOSE" if settings_panel.visible else "F2 AUDIO"
+	var text: String = SOUND_CAPTIONS[sound_id]
+	var side := "<" if horizontal_offset < -120.0 else (">" if horizontal_offset > 120.0 else "")
+	if side == "<":
+		text = "< " + text
+	elif side == ">":
+		text = text + " >"
+	for c in _captions:
+		if c["text"] == text:
+			c["time"] = 1.8
+			return
+	_captions.append({"text": text, "time": 1.8})
+	while _captions.size() > 3:
+		_captions.pop_front()
 
 func get_audio_settings() -> Dictionary:
 	return _audio_settings.duplicate(true)
@@ -429,53 +162,222 @@ func get_audio_settings() -> Dictionary:
 func get_accessibility_settings() -> Dictionary:
 	return _accessibility_settings.duplicate(true)
 
-func _configure_audio_settings() -> void:
-	range_option.add_item("FULL RANGE")
-	range_option.add_item("NIGHT MODE")
-	_load_audio_settings()
-	master_slider.value = float(_audio_settings["master_db"])
-	sfx_slider.value = float(_audio_settings["sfx_db"])
-	ambience_slider.value = float(_audio_settings["ambience_db"])
-	mute_check.button_pressed = bool(_audio_settings["muted"])
-	range_option.select(1 if String(_audio_settings["dynamic_range"]) == "night" else 0)
-	high_contrast_check.button_pressed = bool(_accessibility_settings["high_contrast"])
-	reduced_motion_check.button_pressed = bool(_accessibility_settings["reduced_motion"])
-	captions_check.button_pressed = bool(_accessibility_settings["sound_captions"])
-	master_slider.value_changed.connect(func(value: float) -> void:
-		_audio_settings["master_db"] = value
-		audio_settings_changed.emit(get_audio_settings())
-	)
-	sfx_slider.value_changed.connect(func(value: float) -> void:
-		_audio_settings["sfx_db"] = value
-		audio_settings_changed.emit(get_audio_settings())
-	)
-	ambience_slider.value_changed.connect(func(value: float) -> void:
-		_audio_settings["ambience_db"] = value
-		audio_settings_changed.emit(get_audio_settings())
-	)
-	master_slider.drag_ended.connect(func(_changed: bool) -> void: _save_audio_settings())
-	sfx_slider.drag_ended.connect(func(_changed: bool) -> void: _save_audio_settings())
-	ambience_slider.drag_ended.connect(func(_changed: bool) -> void: _save_audio_settings())
-	mute_check.toggled.connect(func(enabled: bool) -> void:
-		_audio_settings["muted"] = enabled
-		_save_audio_settings()
-		audio_settings_changed.emit(get_audio_settings())
-	)
-	range_option.item_selected.connect(func(index: int) -> void:
-		_audio_settings["dynamic_range"] = "night" if index == 1 else "full"
-		_save_audio_settings()
-		audio_settings_changed.emit(get_audio_settings())
-	)
-	high_contrast_check.toggled.connect(_on_accessibility_toggled.bind("high_contrast"))
-	reduced_motion_check.toggled.connect(_on_accessibility_toggled.bind("reduced_motion"))
-	captions_check.toggled.connect(_on_accessibility_toggled.bind("sound_captions"))
+func mouse_over_playfield() -> bool:
+	return _mode == "play" and _mouse.y >= 0 and _mouse.y < PLAY_H
 
-func _on_accessibility_toggled(enabled: bool, key: String) -> void:
-	_accessibility_settings[key] = enabled
-	_save_audio_settings()
-	accessibility_settings_changed.emit(get_accessibility_settings())
+func mouse_position() -> Vector2:
+	return _mouse
 
-func _load_audio_settings() -> void:
+# ------------------------------------------------------------------ frame ----
+
+func _process(delta: float) -> void:
+	_time += delta
+	_intro_time = maxf(0.0, _intro_time - delta)
+	for k in _tile_pulse.keys():
+		_tile_pulse[k] = maxf(0.0, float(_tile_pulse[k]) - delta * 3.0)
+	for i in range(_invalid_marks.size() - 1, -1, -1):
+		if _time - _invalid_marks[i].z > 0.45:
+			_invalid_marks.remove_at(i)
+	for i in range(_captions.size() - 1, -1, -1):
+		_captions[i]["time"] = float(_captions[i]["time"]) - delta
+		if float(_captions[i]["time"]) <= 0.0:
+			_captions.remove_at(i)
+	_update_hover()
+	_minimap_timer -= delta
+	if terrain != null and _minimap_timer <= 0.0 and int(terrain.revision) != _minimap_rev:
+		_rebuild_minimap()
+		_minimap_timer = 0.25
+	_canvas.queue_redraw()
+
+func _update_hover() -> void:
+	_hover = {}
+	if minion_root == null:
+		return
+	if mouse_over_playfield():
+		_hover = minion_root.pick(_screen_to_world(_mouse), minion_root.selected_job, _mouse_dir)
+		minion_root.hovered = _hover.get("skeleton")
+		minion_root.hover_valid = bool(_hover.get("valid", false))
+	else:
+		minion_root.hovered = null
+
+func _screen_to_world(p: Vector2) -> Vector2:
+	if camera == null:
+		return p
+	return p + camera.get_screen_center_position() - SCREEN * 0.5
+
+func _view_left() -> float:
+	return camera.get_screen_center_position().x - SCREEN.x * 0.5 if camera != null else 0.0
+
+# ------------------------------------------------------------------ input ----
+
+func _on_gui_input(event: InputEvent) -> void:
+	if event is InputEventMouseMotion:
+		var prev := _mouse
+		_mouse = event.position
+		if absf(_mouse.x - prev.x) > 0.5:
+			_mouse_dir = 1 if _mouse.x > prev.x else -1
+		if _drag_button != 0:
+			camera_drag_requested.emit(_drag_last.x - _mouse.x)
+			_drag_last = _mouse
+		if _minimap_drag:
+			_minimap_jump(_mouse)
+		_hover_tile = _tile_at(_mouse)
+		return
+	if not (event is InputEventMouseButton):
+		return
+	var mb := event as InputEventMouseButton
+	_mouse = mb.position
+	if not mb.pressed:
+		if mb.button_index == _drag_button:
+			_drag_button = 0
+		if mb.button_index == MOUSE_BUTTON_LEFT:
+			_minimap_drag = false
+		return
+	match mb.button_index:
+		MOUSE_BUTTON_WHEEL_UP, MOUSE_BUTTON_WHEEL_LEFT:
+			camera_drag_requested.emit(-40.0)
+			return
+		MOUSE_BUTTON_WHEEL_DOWN, MOUSE_BUTTON_WHEEL_RIGHT:
+			camera_drag_requested.emit(40.0)
+			return
+		MOUSE_BUTTON_RIGHT, MOUSE_BUTTON_MIDDLE:
+			if _mode == "play":
+				_drag_button = mb.button_index
+				_drag_last = _mouse
+			return
+		MOUSE_BUTTON_LEFT:
+			_left_click(_mouse)
+
+func _left_click(p: Vector2) -> void:
+	match _mode:
+		"menu", "levels":
+			for row in _menu_rows:
+				if (row["rect"] as Rect2).has_point(p):
+					(row["action"] as Callable).call()
+					return
+			if _mode == "levels":
+				_mode = "menu"
+			else:
+				_close_menu()
+			return
+		"result":
+			for row in _menu_rows:
+				if (row["rect"] as Rect2).has_point(p):
+					(row["action"] as Callable).call()
+			return
+	if p.y >= BAR_Y:
+		_click_bar(p)
+		return
+	if _intro_time > 0.0 and _intro_rect().has_point(p):
+		_intro_time = 0.0
+		return
+	var s = _hover.get("skeleton")
+	if s != null and minion_root.assign(s, minion_root.selected_job):
+		play_feedback(minion_root.selected_job)
+		_intro_time = minf(_intro_time, 0.4)
+	else:
+		_invalid_marks.append(Vector3(p.x, p.y, _time))
+		if minion_root.charges(minion_root.selected_job) <= 0 and not (minion_root.selected_job == "blocker" and s != null and s.state == Skeleton.BLOCK):
+			_tile_pulse["empty_" + minion_root.selected_job] = 1.0
+
+func _click_bar(p: Vector2) -> void:
+	var t := _tile_at(p)
+	if t.is_empty():
+		return
+	if JOBS.has(t):
+		job_selected.emit(t)
+	elif t == "pause":
+		pause_toggled.emit()
+	elif t == "speed":
+		_cycle_speed()
+	elif t == "restart":
+		restart_requested.emit()
+	elif t == "menu":
+		_open_menu()
+	elif t == "minimap":
+		_minimap_drag = true
+		_minimap_jump(p)
+
+func _minimap_jump(p: Vector2) -> void:
+	if terrain == null:
+		return
+	var fx := clampf((p.x - MINIMAP.position.x) / MINIMAP.size.x, 0.0, 1.0)
+	camera_jump_requested.emit(fx * float(terrain.width))
+
+func _tile_at(p: Vector2) -> String:
+	if p.y < BAR_Y:
+		return ""
+	for i in JOBS.size():
+		if _job_rect(i).has_point(p):
+			return JOBS[i]
+	var utils := ["pause", "speed", "restart", "menu"]
+	for i in utils.size():
+		if _util_rect(i).has_point(p):
+			return utils[i]
+	if MINIMAP.has_point(p):
+		return "minimap"
+	return ""
+
+func _job_rect(i: int) -> Rect2:
+	return Rect2(Vector2(4 + i * 36, 323), TILE)
+
+func _util_rect(i: int) -> Rect2:
+	return Rect2(Vector2(154 + i * 26, 323), UTIL_TILE)
+
+func _unhandled_input(event: InputEvent) -> void:
+	if not (event is InputEventKey) or not event.pressed or event.echo:
+		return
+	var key := (event as InputEventKey).keycode
+	if _mode == "result":
+		if key == KEY_ENTER or key == KEY_SPACE or key == KEY_KP_ENTER:
+			if _result_success and LevelState.has_next_level():
+				next_requested.emit()
+			else:
+				restart_requested.emit()
+		elif key == KEY_R:
+			restart_requested.emit()
+		elif key == KEY_ESCAPE or key == KEY_F4:
+			_open_levels()
+		return
+	if _mode != "play":
+		if key == KEY_ESCAPE:
+			_close_menu() if _mode == "menu" else _open_menu()
+		return
+	match key:
+		KEY_1: job_selected.emit("blocker")
+		KEY_2: job_selected.emit("builder")
+		KEY_3: job_selected.emit("digger")
+		KEY_4: job_selected.emit("featherfall")
+		KEY_SPACE, KEY_P: pause_toggled.emit()
+		KEY_F: _cycle_speed()
+		KEY_R: restart_requested.emit()
+		KEY_ESCAPE: _open_menu()
+		KEY_F4: _open_levels()
+		_: return
+	get_viewport().set_input_as_handled()
+
+func _cycle_speed() -> void:
+	_speed = 1 if _speed >= 3 else _speed + 1
+	speed_requested.emit(float(_speed))
+
+func _open_menu() -> void:
+	_mode = "menu"
+	if minion_root != null:
+		minion_root.paused = true
+
+func _open_levels() -> void:
+	_mode = "levels"
+	if minion_root != null:
+		minion_root.paused = true
+
+func _close_menu() -> void:
+	_mode = "play"
+	if minion_root != null:
+		minion_root.paused = _paused
+
+# --------------------------------------------------------------- settings ----
+
+func _load_settings() -> void:
 	var config := ConfigFile.new()
 	if config.load("user://settings.cfg") != OK:
 		return
@@ -484,7 +386,7 @@ func _load_audio_settings() -> void:
 	for key in _accessibility_settings.keys():
 		_accessibility_settings[key] = config.get_value("accessibility", key, _accessibility_settings[key])
 
-func _save_audio_settings() -> void:
+func _save_settings() -> void:
 	var config := ConfigFile.new()
 	config.load("user://settings.cfg")
 	for key in _audio_settings.keys():
@@ -493,214 +395,362 @@ func _save_audio_settings() -> void:
 		config.set_value("accessibility", key, _accessibility_settings[key])
 	config.save("user://settings.cfg")
 
-func _cycle_march_speed() -> void:
-	_march_speed = 1 if _march_speed >= 3 else _march_speed + 1
-	speed_button.text = "F SPEED %d×" % _march_speed
-	speed_button.tooltip_text = "March speed: %d× (F cycles)" % _march_speed
-	speed_requested.emit(float(_march_speed))
+func _toggle_accessibility(key: String) -> void:
+	_accessibility_settings[key] = not bool(_accessibility_settings[key])
+	_save_settings()
+	accessibility_settings_changed.emit(get_accessibility_settings())
 
-func _select_blocker() -> void:
-	if blockers_remaining <= 0:
-		return
-	selected_job = "blocker"
-	_update_job_buttons()
-	job_selected.emit(selected_job)
+func _cycle_volume() -> void:
+	var idx := VOLUME_STEPS.find(float(_audio_settings["master_db"]))
+	_audio_settings["master_db"] = VOLUME_STEPS[(idx + 1) % VOLUME_STEPS.size()]
+	_save_settings()
+	audio_settings_changed.emit(get_audio_settings())
 
-func _select_builder() -> void:
-	if builders_remaining <= 0:
-		return
-	selected_job = "builder"
-	_update_job_buttons()
-	job_selected.emit(selected_job)
+func _toggle_mute() -> void:
+	_audio_settings["muted"] = not bool(_audio_settings["muted"])
+	_save_settings()
+	audio_settings_changed.emit(get_audio_settings())
 
-func _select_digger() -> void:
-	if diggers_remaining <= 0:
-		return
-	selected_job = "digger"
-	_update_job_buttons()
-	job_selected.emit(selected_job)
+# ---------------------------------------------------------------- drawing ----
 
-func _select_featherfall() -> void:
-	if featherfalls_remaining <= 0:
-		return
-	selected_job = "featherfall"
-	_update_job_buttons()
-	job_selected.emit(selected_job)
+func _draw_hud() -> void:
+	var ci := _canvas
+	_draw_status(ci)
+	_draw_bar(ci)
+	if _mode == "play":
+		_draw_intro(ci)
+		_draw_captions(ci)
+		for m in _invalid_marks:
+			var a := 1.0 - (_time - m.z) / 0.45
+			var c := Color(Pal.BLOOD.r, Pal.BLOOD.g, Pal.BLOOD.b, a)
+			for k in range(-3, 4):
+				ci.draw_rect(Rect2(m.x + k, m.y + k, 1, 1), c)
+				ci.draw_rect(Rect2(m.x + k, m.y - k, 1, 1), c)
+		if _paused:
+			var blink := int(_time * 2.0) % 2 == 0
+			if blink:
+				PixelFont.draw_text_centered(ci, SCREEN.x * 0.5, 150, "PAUSED - CLICK TO ASSIGN, SPACE TO RESUME", Pal.UI_TEXT, 1, Pal.INK)
+	_menu_rows.clear()
+	match _mode:
+		"menu": _draw_menu(ci)
+		"levels": _draw_levels(ci)
+		"result": _draw_result(ci)
+	_draw_cursor(ci)
 
-func _build_hint_text(stats: Dictionary) -> String:
-	var debug_text := "  •  F3 hitbox ON" if stats.get("debug_click_areas", false) else "  •  F3 hitboxes"
-	debug_text += "  •  F4 levels"
-	if selected_job == "builder" and builders_remaining > 0:
-		return "BUILD selected: click a grounded skeleton by the gold mark. A/D pan. R restarts." + debug_text
-	if selected_job == "blocker" and blockers_remaining > 0:
-		return "BLOCK selected: brace/release a skeleton. A/D pan. R restarts." + debug_text
-	if selected_job == "digger" and diggers_remaining > 0:
-		return "DIG selected: click a skeleton standing on cracked ash floor. A/D pan. R restarts." + debug_text
-	if selected_job == "featherfall" and featherfalls_remaining > 0:
-		return "FEATHER selected: bless one skeleton to survive its next fatal drop. A/D pan. R restarts." + debug_text
-	if builders_remaining <= 0 and diggers_remaining <= 0 and featherfalls_remaining <= 0:
-		return "Bones and picks spent. Keep marching to the uplight. R restarts." + debug_text
-	if builders_remaining <= 0:
-		return "Build bones spent. Keep marching to the uplight. R restarts." + debug_text
-	if int(stats.get("spawned", 0)) == 0 and int(stats.get("active", 0)) == 0:
-		return "Click the pulsing spawn portal to begin. Use A/D or arrows to pan. R restarts." + debug_text
-	return "Pick a skeleton skill from the bottom dock, then click a skeleton. A/D pan. R restarts." + debug_text
+func _panel(ci: CanvasItem, r: Rect2, fill := Pal.UI_PANEL, edge := Pal.UI_EDGE) -> void:
+	ci.draw_rect(r.grow(1), Pal.INK)
+	ci.draw_rect(r, edge)
+	ci.draw_rect(r.grow(-1), fill)
+	ci.draw_rect(Rect2(r.position + Vector2(1, 1), Vector2(r.size.x - 2, 1)), edge.lightened(0.15))
 
-func _update_job_buttons() -> void:
-	blocker_button.disabled = blockers_remaining <= 0
-	builder_button.disabled = builders_remaining <= 0
-	digger_button.disabled = diggers_remaining <= 0
-	featherfall_button.disabled = featherfalls_remaining <= 0
-	_style_job_button(blocker_button, selected_job == "blocker", blocker_button.disabled, COLOR_BLOCK)
-	_style_job_button(builder_button, selected_job == "builder", builder_button.disabled, COLOR_BUILD)
-	_style_job_button(digger_button, selected_job == "digger", digger_button.disabled, COLOR_DIG)
-	_style_job_button(featherfall_button, selected_job == "featherfall", featherfall_button.disabled, COLOR_FEATHER)
+func _draw_status(ci: CanvasItem) -> void:
+	ci.draw_rect(Rect2(0, 0, SCREEN.x, 11), Color(Pal.UI_BG.r, Pal.UI_BG.g, Pal.UI_BG.b, 0.78))
+	var out := int(_stats.get("active", 0))
+	var rescued := int(_stats.get("rescued", 0))
+	var need := int(_stats.get("required", 0))
+	var lost := int(_stats.get("lost", 0))
+	var x := 4.0
+	PixelFont.draw_text(ci, Vector2(x, 2), "OUT", Pal.UI_DIM)
+	PixelFont.draw_text(ci, Vector2(x + 22, 2), str(out), Pal.UI_TEXT)
+	x += 44
+	PixelFont.draw_text(ci, Vector2(x, 2), "SAVED", Pal.UI_DIM)
+	var in_col := Pal.MINT if rescued >= need else Pal.UI_TEXT
+	in_col = in_col.lerp(Color.WHITE, float(_tile_pulse.get("in", 0.0)))
+	PixelFont.draw_text(ci, Vector2(x + 34, 2), "%d/%d" % [rescued, need], in_col)
+	x += 34 + PixelFont.text_width("%d/%d" % [rescued, need]) + 12
+	PixelFont.draw_text(ci, Vector2(x, 2), "LOST", Pal.UI_DIM)
+	PixelFont.draw_text(ci, Vector2(x + 28, 2), str(lost), Pal.BLOOD if lost > 0 else Pal.UI_TEXT)
+	x += 48
+	var waiting := int(_stats.get("total", 0)) - int(_stats.get("spawned", 0))
+	PixelFont.draw_text(ci, Vector2(x, 2), "TO COME", Pal.UI_DIM)
+	PixelFont.draw_text(ci, Vector2(x + 46, 2), str(waiting), Pal.UI_TEXT)
+	# Hover readout in the middle: what the cursor is on.
+	var label := ""
+	if not _hover_tile.is_empty() and _mouse.y >= BAR_Y:
+		label = _tile_label(_hover_tile)
+	var title := "%02d %s" % [int(_stats.get("level_number", LevelState.current_level)), String(_stats.get("level_name", "")).to_upper()]
+	if _speed > 1:
+		title = ">>%d  " % _speed + title
+	PixelFont.draw_text(ci, Vector2(SCREEN.x - 4 - PixelFont.text_width(title), 2), title, Pal.GOLD if _speed > 1 else Pal.UI_DIM)
+	if not label.is_empty():
+		PixelFont.draw_text_centered(ci, 372, 2, label, Pal.UI_TEXT)
 
-func _apply_visual_style() -> void:
-	# Corner-and-bottom bone UI: objective appears in the upper-left then collapses;
-	# stats stay small in the upper-right; actions live in a bottom horizontal stack.
-	job_bar.add_theme_stylebox_override("panel", _panel_box(Color(0.015, 0.014, 0.013, 0.88), Color(0.78, 0.74, 0.64, 0.62), 1, 6))
-	stats_panel.add_theme_stylebox_override("panel", _panel_box(Color(0.012, 0.012, 0.011, 0.82), Color(0.78, 0.74, 0.64, 0.58), 1, 6))
-	skill_dock.add_theme_stylebox_override("panel", _panel_box(Color(0.010, 0.010, 0.009, 0.62), Color(0.88, 0.84, 0.74, 0.52), 1, 6))
-	chamber_map.add_theme_stylebox_override("panel", _panel_box(Color(0.012, 0.012, 0.011, 0.86), Color(0.70, 0.68, 0.62, 0.54), 1, 6))
-	tutorial_popup.add_theme_stylebox_override("panel", _panel_box(Color(0.012, 0.011, 0.010, 0.96), Color(0.88, 0.84, 0.74, 0.82), 2, 12))
+func _tile_label(t: String) -> String:
+	if JOBS.has(t):
+		return "%s  [%d]  %d LEFT" % [JOB_LABELS[t], JOBS.find(t) + 1, int(_stats.get(JOB_STAT_KEYS[t], 0))]
+	match t:
+		"pause": return "PAUSE [SPACE]"
+		"speed": return "SPEED %d× [F]" % _speed
+		"restart": return "RESTART [R]"
+		"menu": return "MENU [ESC]"
+		"minimap": return "MAP - CLICK TO LOOK"
+	return ""
 
-	for label in [mission_label, goal_label, objective_collapsed_label, score_label, stats_label, hint_label, event_log_label, chamber_title, campaign_track_label, inspect_label, result_label, tutorial_skull_label, tutorial_title, tutorial_text, settings_title, master_label, sfx_label, ambience_label, range_label, accessibility_title, sound_caption_label]:
-		label.add_theme_font_override("font", _spooky_font)
-		label.add_theme_color_override("font_shadow_color", Color(0.0, 0.0, 0.0, 0.88))
-		label.add_theme_constant_override("shadow_offset_x", 1)
-		label.add_theme_constant_override("shadow_offset_y", 1)
+func _draw_bar(ci: CanvasItem) -> void:
+	ci.draw_rect(Rect2(0, BAR_Y, SCREEN.x, SCREEN.y - BAR_Y), Pal.UI_BG)
+	ci.draw_rect(Rect2(0, BAR_Y, SCREEN.x, 1), Pal.UI_EDGE)
+	var selected := String(_stats.get("selected_job", ""))
+	for i in JOBS.size():
+		var job: String = JOBS[i]
+		var r := _job_rect(i)
+		var count := int(_stats.get(JOB_STAT_KEYS[job], 0))
+		var is_sel := job == selected
+		var accent: Color = JOB_COLORS[job]
+		var fill := Pal.UI_PANEL_LIGHT if is_sel else Pal.UI_PANEL
+		if _hover_tile == job and not is_sel:
+			fill = fill.lightened(0.06)
+		_panel(ci, r, fill, accent if is_sel else Pal.UI_EDGE)
+		var pulse := float(_tile_pulse.get(job, 0.0))
+		if pulse > 0.0:
+			ci.draw_rect(r.grow(-1), Color(accent.r, accent.g, accent.b, 0.35 * pulse))
+		var empty_pulse := float(_tile_pulse.get("empty_" + job, 0.0))
+		if empty_pulse > 0.0:
+			ci.draw_rect(r.grow(-1), Color(Pal.BLOOD.r, Pal.BLOOD.g, Pal.BLOOD.b, 0.4 * empty_pulse))
+		var mod := Color.WHITE if count > 0 else Color(0.45, 0.42, 0.5, 1.0)
+		var anim: String = JOB_ICONS[job]
+		var frame := int(_time * 8.0) if is_sel else 0
+		if anim == "build":
+			frame = 0
+		SpriteAtlas.draw(ci, anim, frame, Vector2(r.position.x + 12, r.position.y + 29), 1.0, mod)
+		PixelFont.draw_text(ci, r.position + Vector2(3, 3), str(i + 1), Pal.UI_DIM)
+		var count_text := str(count)
+		PixelFont.draw_text(ci, Vector2(r.end.x - 3 - PixelFont.text_width(count_text), r.end.y - 10), count_text, accent if count > 0 else Pal.UI_DIM, 1, Pal.INK)
+		if is_sel:
+			ci.draw_rect(Rect2(r.position.x + 2, r.end.y - 2, r.size.x - 4, 1), accent)
+	var utils := ["pause", "speed", "restart", "menu"]
+	for i in utils.size():
+		var r := _util_rect(i)
+		var active: bool = (utils[i] == "pause" and _paused) or (utils[i] == "speed" and _speed > 1)
+		_panel(ci, r, Pal.UI_PANEL_LIGHT if active else (Pal.UI_PANEL.lightened(0.06) if _hover_tile == utils[i] else Pal.UI_PANEL), Pal.GOLD if active else Pal.UI_EDGE)
+		_draw_util_icon(ci, utils[i], r.get_center().round(), Pal.GOLD if active else Pal.UI_TEXT)
+	_draw_minimap(ci)
 
-	mission_label.add_theme_color_override("font_color", COLOR_BONE)
-	mission_label.add_theme_font_size_override("font_size", 15)
-	goal_label.add_theme_color_override("font_color", COLOR_RESCUE)
-	goal_label.add_theme_font_size_override("font_size", 10)
-	objective_collapsed_label.add_theme_color_override("font_color", COLOR_BONE)
-	objective_collapsed_label.add_theme_font_size_override("font_size", 12)
-	score_label.add_theme_color_override("font_color", Color("f7f1e4"))
-	score_label.add_theme_font_size_override("font_size", 11)
-	stats_label.add_theme_color_override("font_color", COLOR_MUTED_BONE)
-	stats_label.add_theme_font_size_override("font_size", 10)
-	hint_label.add_theme_color_override("font_color", Color("e8e1d4"))
-	hint_label.add_theme_font_size_override("font_size", 10)
-	event_log_label.add_theme_color_override("font_color", COLOR_MUTED_BONE)
-	event_log_label.add_theme_font_size_override("font_size", 9)
-	chamber_title.add_theme_color_override("font_color", Color("f0eadc"))
-	chamber_title.add_theme_font_size_override("font_size", 11)
-	campaign_track_label.add_theme_color_override("font_color", Color("d6d0c2"))
-	campaign_track_label.add_theme_font_size_override("font_size", 9)
-	tutorial_skull_label.add_theme_color_override("font_color", Color("f3eddf"))
-	tutorial_skull_label.add_theme_font_size_override("font_size", 86)
-	tutorial_title.add_theme_color_override("font_color", Color("f7f1e4"))
-	tutorial_title.add_theme_font_size_override("font_size", 20)
-	tutorial_text.add_theme_color_override("font_color", Color("d8d1c2"))
-	tutorial_text.add_theme_font_size_override("font_size", 15)
+func _draw_util_icon(ci: CanvasItem, kind: String, c: Vector2, col: Color) -> void:
+	match kind:
+		"pause":
+			ci.draw_rect(Rect2(c.x - 4, c.y - 5, 3, 10), col)
+			ci.draw_rect(Rect2(c.x + 1, c.y - 5, 3, 10), col)
+		"speed":
+			for k in 2:
+				for row in 9:
+					var w := 4 - absi(row - 4)
+					ci.draw_rect(Rect2(c.x - 6 + k * 6, c.y - 4 + row, w + 1, 1), col)
+			PixelFont.draw_text(ci, c + Vector2(-2, 7), str(_speed), col)
+		"restart":
+			for a in 14:
+				var ang := -0.6 + a * 0.36
+				ci.draw_rect(Rect2(roundf(c.x + cos(ang) * 5), roundf(c.y + sin(ang) * 5), 1, 1), col)
+			ci.draw_rect(Rect2(c.x + 3, c.y - 6, 3, 1), col)
+			ci.draw_rect(Rect2(c.x + 5, c.y - 6, 1, 3), col)
+		"menu":
+			for k in 3:
+				ci.draw_rect(Rect2(c.x - 5, c.y - 4 + k * 4, 10, 2), col)
 
-	result_label.add_theme_font_size_override("font_size", 26)
-	inspect_label.add_theme_color_override("font_color", Color("f7f1e4"))
-	inspect_label.add_theme_font_size_override("font_size", 18)
-	result_label.add_theme_constant_override("shadow_offset_x", 2)
-	result_label.add_theme_constant_override("shadow_offset_y", 2)
-	perf_label.add_theme_font_override("font", _spooky_font)
-	perf_label.add_theme_font_size_override("font_size", 11)
-	perf_label.add_theme_color_override("font_color", Color("f0eadc"))
-	perf_label.add_theme_color_override("font_shadow_color", Color(0.0, 0.0, 0.0, 0.9))
-	perf_label.add_theme_constant_override("shadow_offset_x", 1)
-	perf_label.add_theme_constant_override("shadow_offset_y", 1)
-
-	for button in [blocker_button, builder_button, digger_button, featherfall_button]:
-		button.add_theme_font_override("font", _spooky_font)
-		button.add_theme_font_size_override("font_size", 10)
-		button.add_theme_color_override("font_disabled_color", Color(0.42, 0.40, 0.37, 0.9))
-		button.add_theme_color_override("font_color", Color("eee7d8"))
-		button.add_theme_color_override("font_hover_color", Color("ffffff"))
-		button.add_theme_color_override("font_pressed_color", Color("ffffff"))
-		button.add_theme_stylebox_override("focus", StyleBoxEmpty.new())
-		button.alignment = HORIZONTAL_ALIGNMENT_CENTER
-	_style_utility_button(level_list_toggle_button)
-	_style_utility_button(speed_button)
-	_style_utility_button(settings_button)
-	_style_utility_button(mute_check)
-	_style_utility_button(range_option)
-	_style_utility_button(high_contrast_check)
-	_style_utility_button(reduced_motion_check)
-	_style_utility_button(captions_check)
-	_style_utility_button(tutorial_ok_button)
-	settings_panel.add_theme_stylebox_override("panel", _panel_box(Color(0.012, 0.011, 0.010, 0.96), Color(0.58, 0.82, 0.72, 0.76), 1, 8))
-	settings_title.add_theme_color_override("font_color", COLOR_RESCUE)
-	accessibility_title.add_theme_color_override("font_color", COLOR_FEATHER)
-	sound_caption_label.add_theme_color_override("font_color", COLOR_BONE)
-	sound_caption_label.add_theme_font_size_override("font_size", 13)
-	rescue_progress.show_percentage = false
-	rescue_progress.add_theme_stylebox_override("background", _panel_box(Color(0.04, 0.035, 0.03, 0.95), Color(0.36, 0.34, 0.30, 0.9), 1, 3))
-	rescue_progress.add_theme_stylebox_override("fill", _panel_box(COLOR_RESCUE.darkened(0.18), COLOR_RESCUE.lightened(0.22), 1, 3))
-
-func _style_job_button(button: Button, selected: bool, disabled: bool, accent: Color) -> void:
-	var fill := Color(0.025, 0.024, 0.022, 0.94)
-	var border := Color(accent, 0.58)
-	if disabled:
-		fill = Color(0.012, 0.012, 0.012, 0.70)
-		border = Color(0.28, 0.27, 0.25, 0.70)
-		button.add_theme_color_override("font_color", Color(0.42, 0.40, 0.37, 0.9))
-	elif selected:
-		fill = Color(accent.darkened(0.66), 0.98)
-		border = accent.lightened(0.16)
-		button.add_theme_color_override("font_color", accent.lightened(0.38))
+func _rebuild_minimap() -> void:
+	_minimap_rev = int(terrain.revision)
+	var w := int(MINIMAP.size.x)
+	var h := int(MINIMAP.size.y)
+	var img := Image.create(w, h, false, Image.FORMAT_RGBA8)
+	img.fill(Color("0b0910"))
+	var tw := float(terrain.width)
+	var th := float(terrain.height)
+	var pal := Pal.biome(terrain.biome)
+	var stone: Color = (pal["stone"] as Array)[1]
+	var steel: Color = (pal["steel"] as Array)[1]
+	for my in h:
+		for mx in w:
+			var sx := int((mx + 0.5) / w * tw)
+			var y0 := int(float(my) / h * th)
+			var y1 := int(float(my + 1) / h * th)
+			var hit := 0
+			for sy in range(y0, y1, 2):
+				var m: int = terrain.material_at(sx, sy)
+				if m != 0:
+					hit = m
+					break
+			if hit != 0:
+				var c := stone
+				if hit == 2:
+					c = steel
+				elif hit == 3:
+					c = Pal.GOLD
+				elif hit == 4:
+					c = (pal["crumble"] as Array)[1]
+				img.set_pixel(mx, my, c)
+	if _minimap_tex == null:
+		_minimap_tex = ImageTexture.create_from_image(img)
 	else:
-		button.add_theme_color_override("font_color", accent.lightened(0.25))
-	button.add_theme_stylebox_override("normal", _panel_box(fill, border, 1 if not selected else 2, 5))
-	button.add_theme_stylebox_override("hover", _panel_box(fill.lightened(0.10), border.lightened(0.18), 2, 5))
-	button.add_theme_stylebox_override("pressed", _panel_box(fill.darkened(0.08), border.lightened(0.28), 2, 5))
-	button.add_theme_stylebox_override("disabled", _panel_box(fill, border, 1, 5))
+		_minimap_tex.update(img)
 
-func _style_utility_button(button: Button) -> void:
-	button.add_theme_font_override("font", _spooky_font)
-	button.add_theme_font_size_override("font_size", 11)
-	button.add_theme_color_override("font_color", Color("eee7d8"))
-	button.add_theme_color_override("font_hover_color", Color("ffffff"))
-	button.add_theme_color_override("font_pressed_color", Color("080807"))
-	button.add_theme_stylebox_override("focus", StyleBoxEmpty.new())
-	button.add_theme_stylebox_override("normal", _panel_box(Color(0.025, 0.024, 0.022, 0.94), Color(0.72, 0.69, 0.61, 0.70), 1, 5))
-	button.add_theme_stylebox_override("hover", _panel_box(Color(0.075, 0.072, 0.066, 0.96), Color(0.90, 0.86, 0.75, 0.85), 1, 5))
-	button.add_theme_stylebox_override("pressed", _panel_box(Color(0.82, 0.78, 0.68, 0.96), Color(1.0, 0.98, 0.90, 1.0), 2, 5))
-	button.alignment = HORIZONTAL_ALIGNMENT_CENTER
-
-func _panel_box(fill: Color, border: Color, border_width: int, corner_radius: int) -> StyleBoxFlat:
-	var box := StyleBoxFlat.new()
-	box.bg_color = fill
-	box.border_color = border
-	box.border_width_left = border_width
-	box.border_width_top = border_width
-	box.border_width_right = border_width
-	box.border_width_bottom = border_width
-	box.corner_radius_top_left = corner_radius
-	box.corner_radius_top_right = corner_radius
-	box.corner_radius_bottom_left = corner_radius
-	box.corner_radius_bottom_right = corner_radius
-	box.content_margin_left = 4
-	box.content_margin_top = 3
-	box.content_margin_right = 4
-	box.content_margin_bottom = 3
-	return box
-
-func _make_spooky_font() -> SystemFont:
-	var font := SystemFont.new()
-	font.font_names = PackedStringArray(["Copperplate", "Avenir Next Condensed", "Georgia", "Times New Roman"])
-	font.antialiasing = TextServer.FONT_ANTIALIASING_GRAY
-	return font
-
-func _toggle_perf_overlay() -> void:
-	_perf_overlay_enabled = not _perf_overlay_enabled
-	perf_label.visible = _perf_overlay_enabled
-	_update_perf_overlay(true)
-
-func _update_perf_overlay(force := false) -> void:
-	if not force and not _perf_overlay_enabled:
+func _draw_minimap(ci: CanvasItem) -> void:
+	_panel(ci, MINIMAP.grow(1), Color("0b0910"), Pal.UI_EDGE)
+	if _minimap_tex != null:
+		ci.draw_texture(_minimap_tex, MINIMAP.position)
+	if terrain == null:
 		return
-	perf_label.text = "FPS %d   ACT %d   SPN %d/%d   NODES %d" % [
-		Engine.get_frames_per_second(),
-		_last_stats.get("active", 0),
-		_last_stats.get("spawned", 0),
-		_last_stats.get("total", 0),
-		get_tree().get_node_count(),
+	var sx := MINIMAP.size.x / float(terrain.width)
+	var sy := MINIMAP.size.y / float(terrain.height)
+	# Hazard line.
+	var hy := MINIMAP.position.y + LevelState.HAZARD_Y * sy
+	var hk := String(LevelState.config().get("hazard", "miasma"))
+	ci.draw_rect(Rect2(MINIMAP.position.x, hy, MINIMAP.size.x, MINIMAP.end.y - hy), Color(Pal.hazard(hk)["skin"], 0.9))
+	# Exit and hatch.
+	var e: Vector2 = level_controller.object_root.exit_pos
+	ci.draw_rect(Rect2(MINIMAP.position.x + e.x * sx - 1, MINIMAP.position.y + e.y * sy - 3, 3, 3), Pal.MINT)
+	var hpos: Vector2 = level_controller.object_root.spawn_portal_pos
+	ci.draw_rect(Rect2(MINIMAP.position.x + hpos.x * sx - 1, MINIMAP.position.y + hpos.y * sy - 2, 3, 2), Pal.EMBER)
+	# Skeletons.
+	for s in minion_root.skeletons:
+		if s.is_alive():
+			var c := Pal.BONE
+			if s.state == Skeleton.BLOCK:
+				c = Pal.BLOCK_COLOR
+			elif s.state == Skeleton.BUILD:
+				c = Pal.GOLD
+			elif s.state == Skeleton.DIG:
+				c = Pal.DIG_COLOR
+			ci.draw_rect(Rect2(roundf(MINIMAP.position.x + s.x * sx), roundf(MINIMAP.position.y + (s.y - 6) * sy), 1, 2), c)
+	# View rectangle.
+	var vx := MINIMAP.position.x + _view_left() * sx
+	var vw := SCREEN.x * sx
+	var vr := Rect2(roundf(vx), MINIMAP.position.y, roundf(vw), MINIMAP.size.y)
+	ci.draw_rect(vr, Color(1, 1, 1, 0.75), false, 1.0)
+
+func _intro_rect() -> Rect2:
+	return Rect2(170, 16, 300, 50)
+
+func _draw_intro(ci: CanvasItem) -> void:
+	if _intro_time <= 0.0:
+		return
+	var a := clampf(_intro_time / 0.6, 0.0, 1.0)
+	var r := _intro_rect()
+	var hint := String(LevelState.config().get("hint", ""))
+	var lines := PixelFont.wrap(hint.to_upper(), int(r.size.x) - 12)
+	r.size.y = 30 + lines.size() * PixelFont.LINE_HEIGHT
+	var fill := Pal.UI_PANEL
+	fill.a = 0.92 * a
+	ci.draw_rect(r.grow(1), Color(0, 0, 0, a))
+	ci.draw_rect(r, Color(Pal.UI_EDGE.r, Pal.UI_EDGE.g, Pal.UI_EDGE.b, a))
+	ci.draw_rect(r.grow(-1), fill)
+	var title := "CHAMBER %d - %s" % [LevelState.current_level, String(LevelState.config().get("name", "")).to_upper()]
+	PixelFont.draw_text_centered(ci, r.get_center().x, r.position.y + 5, title, Color(Pal.GOLD, a))
+	for i in lines.size():
+		PixelFont.draw_text_centered(ci, r.get_center().x, r.position.y + 16 + i * PixelFont.LINE_HEIGHT, lines[i], Color(Pal.UI_TEXT, a))
+	var goal := "SAVE %d OF %d" % [int(LevelState.config().get("rescue_required", 0)), int(LevelState.config().get("minions", 0))]
+	PixelFont.draw_text_centered(ci, r.get_center().x, r.end.y - 11, goal, Color(Pal.MINT, a))
+
+func _draw_captions(ci: CanvasItem) -> void:
+	for i in _captions.size():
+		var c: Dictionary = _captions[i]
+		var t := String(c["text"])
+		var w := PixelFont.text_width(t) + 8
+		var y := 292 - i * 12
+		ci.draw_rect(Rect2(SCREEN.x * 0.5 - w * 0.5, y - 2, w, 11), Color(0, 0, 0, 0.7))
+		PixelFont.draw_text_centered(ci, SCREEN.x * 0.5, y, t, Pal.UI_TEXT)
+
+func _menu_button(ci: CanvasItem, r: Rect2, text: String, action: Callable, accent := Pal.UI_EDGE, text_col := Pal.UI_TEXT) -> void:
+	var hot := r.has_point(_mouse)
+	_panel(ci, r, Pal.UI_PANEL_LIGHT if hot else Pal.UI_PANEL, Pal.GOLD if hot else accent)
+	PixelFont.draw_text_centered(ci, r.get_center().x, r.position.y + (r.size.y - 7) * 0.5, text, Pal.GOLD if hot else text_col)
+	_menu_rows.append({"rect": r, "action": action})
+
+func _dim_world(ci: CanvasItem) -> void:
+	ci.draw_rect(Rect2(0, 0, SCREEN.x, PLAY_H), Color(0, 0, 0, 0.55))
+
+func _draw_menu(ci: CanvasItem) -> void:
+	_dim_world(ci)
+	var r := Rect2(220, 40, 200, 240)
+	_panel(ci, r)
+	PixelFont.draw_text_centered(ci, r.get_center().x, r.position.y + 8, "PAUSED", Pal.GOLD, 2, Pal.INK)
+	var rows := [
+		["RESUME", _close_menu],
+		["RESTART CHAMBER", func() -> void: restart_requested.emit()],
+		["CHAMBERS", _open_levels],
+		["SOUND: %s" % ("OFF" if bool(_audio_settings["muted"]) else "ON"), _toggle_mute],
+		["VOLUME: %d%%" % [100 - VOLUME_STEPS.find(float(_audio_settings["master_db"])) * 25], _cycle_volume],
+		["REDUCED MOTION: %s" % ("ON" if bool(_accessibility_settings["reduced_motion"]) else "OFF"), _toggle_accessibility.bind("reduced_motion")],
+		["HIGH CONTRAST: %s" % ("ON" if bool(_accessibility_settings["high_contrast"]) else "OFF"), _toggle_accessibility.bind("high_contrast")],
+		["CAPTIONS: %s" % ("ON" if bool(_accessibility_settings["sound_captions"]) else "OFF"), _toggle_accessibility.bind("sound_captions")],
 	]
+	for i in rows.size():
+		_menu_button(ci, Rect2(r.position.x + 16, r.position.y + 30 + i * 25, r.size.x - 32, 20), rows[i][0], rows[i][1])
+
+func _draw_levels(ci: CanvasItem) -> void:
+	_dim_world(ci)
+	var r := Rect2(90, 20, 460, 290)
+	_panel(ci, r)
+	PixelFont.draw_text_centered(ci, r.get_center().x, r.position.y + 8, "CHAMBERS", Pal.GOLD, 2, Pal.INK)
+	var levels := LevelState.all_levels()
+	for i in levels.size():
+		var cfg: Dictionary = levels[i]
+		var n := int(cfg["number"])
+		var col := i / 6
+		var row := i % 6
+		var br := Rect2(r.position.x + 14 + col * 220, r.position.y + 32 + row * 36, 212, 30)
+		var done := _progress.has(n)
+		var label := "%02d %s" % [n, String(cfg["name"]).to_upper()]
+		_menu_button(ci, br, label, func() -> void: level_selected.emit(n), Pal.MINT_DARK if done else Pal.UI_EDGE, Pal.MINT if n == LevelState.current_level else Pal.UI_TEXT)
+		if done:
+			PixelFont.draw_text(ci, Vector2(br.end.x - 22, br.end.y - 9), str(_progress[n]), Pal.MINT)
+	_menu_button(ci, Rect2(r.get_center().x - 40, r.end.y - 22, 80, 16), "BACK", func() -> void: _mode = "menu")
+
+func _draw_result(ci: CanvasItem) -> void:
+	_dim_world(ci)
+	var r := Rect2(180, 70, 280, 150)
+	_panel(ci, r)
+	var s := _result_stats
+	var title := "CHAMBER CLEARED" if _result_success else "THE CRYPT CLAIMS THEM"
+	PixelFont.draw_text_centered(ci, r.get_center().x, r.position.y + 12, title, Pal.MINT if _result_success else Pal.BLOOD, 2, Pal.INK)
+	var rescued := int(s.get("rescued", 0))
+	var total := int(s.get("total", 0))
+	var need := int(s.get("required", 0))
+	PixelFont.draw_text_centered(ci, r.get_center().x, r.position.y + 40, "SAVED %d OF %d  (NEEDED %d)" % [rescued, total, need], Pal.UI_TEXT)
+	# A row of little skulls: saved in bone, lost in dark.
+	var sx := r.get_center().x - total * 4.5
+	for i in total:
+		var c := Pal.BONE if i < rescued else Pal.UI_EDGE
+		ci.draw_rect(Rect2(sx + i * 9, r.position.y + 56, 5, 4), c)
+		ci.draw_rect(Rect2(sx + i * 9 + 1, r.position.y + 60, 3, 2), c)
+		if i < rescued:
+			ci.draw_rect(Rect2(sx + i * 9 + 3, r.position.y + 57, 1, 1), Pal.EYE)
+	PixelFont.draw_text_centered(ci, r.get_center().x, r.position.y + 72, "SCORE %d" % int(s.get("score", 0)), Pal.GOLD)
+	var by := r.end.y - 34
+	if _result_success and LevelState.has_next_level():
+		_menu_button(ci, Rect2(r.position.x + 20, by, 76, 20), "RETRY", func() -> void: restart_requested.emit())
+		_menu_button(ci, Rect2(r.position.x + 102, by, 76, 20), "CHAMBERS", _open_levels)
+		_menu_button(ci, Rect2(r.position.x + 184, by, 76, 20), "NEXT", func() -> void: next_requested.emit(), Pal.MINT_DARK, Pal.MINT)
+	else:
+		_menu_button(ci, Rect2(r.position.x + 40, by, 90, 20), "RETRY", func() -> void: restart_requested.emit(), Pal.GOLD if not _result_success else Pal.UI_EDGE)
+		_menu_button(ci, Rect2(r.position.x + 150, by, 90, 20), "CHAMBERS", _open_levels)
+	PixelFont.draw_text_centered(ci, r.get_center().x, r.end.y - 10, "ENTER TO CONTINUE", Pal.UI_DIM)
+
+func _draw_cursor(ci: CanvasItem) -> void:
+	if _mouse.x < -50 or DisplayServer.get_name() == "headless":
+		return
+	var p := _mouse.round()
+	if mouse_over_playfield():
+		var s = _hover.get("skeleton")
+		var col := Pal.UI_TEXT
+		if s != null:
+			col = Pal.GOLD if bool(_hover.get("valid", false)) else Pal.BLOOD
+		# Crosshair with an open centre.
+		for k in [2, 3, 4, 5]:
+			for d in [Vector2(k, 0), Vector2(-k, 0), Vector2(0, k), Vector2(0, -k)]:
+				ci.draw_rect(Rect2(p + d + Vector2(1, 1), Vector2.ONE), Pal.INK)
+				ci.draw_rect(Rect2(p + d, Vector2.ONE), col)
+		if s != null:
+			var label: String = s.state_name()
+			var count := int(_hover.get("count", 1))
+			if count > 1:
+				label += " ×%d" % count
+			var lx := p.x + 8
+			if lx + PixelFont.text_width(label) > SCREEN.x - 2:
+				lx = p.x - 8 - PixelFont.text_width(label)
+			PixelFont.draw_text(ci, Vector2(lx, p.y + 6), label, col, 1, Pal.INK)
+	else:
+		var arrow := ["X....", "XX...", "XOX..", "XOOX.", "XOOOX", "XOXXX", "XX...", "X...."]
+		for y in arrow.size():
+			for x in 5:
+				var ch: String = arrow[y][x]
+				if ch != ".":
+					ci.draw_rect(Rect2(p.x + x, p.y + y, 1, 1), Pal.INK if ch == "X" else Pal.UI_TEXT)

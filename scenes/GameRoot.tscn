@@ -1,4 +1,4 @@
-[gd_scene load_steps=7 format=3]
+[gd_scene load_steps=5 format=3]
 
 [ext_resource type="Script" path="res://scripts/core/game_root.gd" id="1"]
 [ext_resource type="PackedScene" path="res://scenes/LevelController.tscn" id="2"]
@@ -11,7 +11,7 @@ script = ExtResource("1")
 [node name="LevelController" parent="." instance=ExtResource("2")]
 
 [node name="Camera2D" type="Camera2D" parent="."]
-position = Vector2(640, 304)
+position = Vector2(320, 180)
 enabled = true
 
 [node name="GameUI" parent="." instance=ExtResource("3")]
