@@ -15,8 +15,8 @@ compatibility/default_parent_skeleton_in_mesh_instance_3d=true
 [application]
 
 config/name="Minions Must March"
-run/main_scene="res://scenes/GameRoot.tscn"
-config/features=PackedStringArray("4.6", "Forward Plus")
+run/main_scene="res://scenes/TitleScreen.tscn"
+config/features=PackedStringArray("4.8", "GL Compatibility")
 config/icon="res://icon.svg"
 
 [display]
@@ -31,5 +31,6 @@ window/stretch/scale_mode="integer"
 
 [rendering]
 
+renderer/rendering_method="gl_compatibility"
 textures/canvas_textures/default_texture_filter=0
 environment/defaults/default_clear_color=Color(0.05, 0.04, 0.06, 1)

@@ -1,36 +1,49 @@
 extends Node2D
 
 # Destructible bitmap terrain. Every pixel holds a material; skeletons query it
-# directly (no physics bodies), diggers carve it and builders add gold bone
-# bricks to it. Only dirty regions are repainted before the texture uploads.
+# directly (no physics bodies). Tools carve exact pixel shapes out of it and
+# report every pixel they removed, so the debris is the terrain that was there.
+# A shader paints the mask on the GPU, which makes edits and restarts instant.
 
 const LevelState := preload("res://scripts/core/level_state.gd")
 const Painter := preload("res://scripts/terrain/level_painter.gd")
+const Pal := preload("res://scripts/art/palette.gd")
+const Music := preload("res://scripts/audio/music.gd")
+const TERRAIN_SHADER := preload("res://scripts/terrain/terrain.gdshader")
 
 signal sfx_requested(sound_id: String, world_position: Vector2)
 signal crumbled(rect: Rect2i, color: Color)
+# Packed (x, y) pixels and their colours, for the debris system.
+signal pixels_removed(points: PackedVector2Array, colors: PackedColorArray, origin: Vector2, force: float)
 
 const AIR := Painter.AIR
 const STONE := Painter.STONE
 const STEEL := Painter.STEEL
 const BONE := Painter.BONE
 const CRUMBLE := Painter.CRUMBLE
+const ROCK := Painter.ROCK
 
 const CRUMBLE_FUSE_TICKS := 360   # 12 seconds at the 30Hz sim rate
 const CRUMBLE_WARN_TICKS := 60
+const MAX_LIGHTS := 16
 
 var width := 720
 var height := LevelState.HEIGHT
 var biome := "crypt"
 var mask := PackedByteArray()
-var image: Image
 var texture: ImageTexture
+var original: ImageTexture
 var crumble_regions: Array[Dictionary] = []
+var light_sources: Array = []   # nodes exposing `lights`; the shader reads them
 var revision := 0  # bumps on any terrain change (the minimap listens)
 
-var _dirty := Rect2i()
+var _dirty := false
 var _high_contrast := false
+var _reduced_motion := false
 var _time := 0.0
+var _light_timer := 0.0
+var _tiles: Image
+var _removed := PackedInt32Array()
 
 func _ready() -> void:
 	setup(LevelState.config())
@@ -41,29 +54,57 @@ func setup(cfg: Dictionary) -> void:
 	mask = Painter.rasterize(cfg, width, height)
 	crumble_regions.clear()
 	for shape in cfg.get("terrain", []):
-		if String(shape[0]) == "rect" and String(shape[5]) == "crumble":
+		if String(shape[0]) == "rect" and shape.size() > 5 and String(shape[5]) == "crumble":
 			crumble_regions.append({
 				"rect": Rect2i(int(shape[1]), int(shape[2]), int(shape[3]), int(shape[4]) + 10),
 				"fuse": -1,
 				"done": false,
 			})
-	_repaint_all()
-
-func _repaint_all() -> void:
-	image = Painter.paint(mask, width, height, biome, _high_contrast)
-	if texture == null:
-		texture = ImageTexture.create_from_image(image)
-	else:
-		texture.set_image(image)
-	_dirty = Rect2i()
+	_removed.clear()
+	texture = ImageTexture.create_from_image(_mask_image())
+	original = ImageTexture.create_from_image(_mask_image())
 	revision += 1
+	_dirty = false
+	_setup_material(cfg)
 	queue_redraw()
 
+func _mask_image() -> Image:
+	return Image.create_from_data(width, height, false, Image.FORMAT_R8, mask)
+
+func _setup_material(cfg: Dictionary) -> void:
+	var tiles: Texture2D = load("res://assets/art/tiles_%s.png" % biome)
+	_tiles = tiles.get_image()
+	if _tiles.is_compressed():
+		_tiles.decompress()
+	var pal := Pal.biome(biome)
+	var mat := ShaderMaterial.new()
+	mat.shader = TERRAIN_SHADER
+	mat.set_shader_parameter("mask", texture)
+	mat.set_shader_parameter("tiles", tiles)
+	mat.set_shader_parameter("original", original)
+	mat.set_shader_parameter("ambient", pal["ambient"])
+	mat.set_shader_parameter("rim", pal["rim"])
+	mat.set_shader_parameter("accent", pal["accent"])
+	mat.set_shader_parameter("core", _average(Rect2i(64, 0, 64, 64)).darkened(0.62))
+	mat.set_shader_parameter("hazard_glow", Pal.hazard(String(cfg.get("hazard", "styx")))["glow"])
+	mat.set_shader_parameter("hazard_y", float(LevelState.HAZARD_Y))
+	mat.set_shader_parameter("high_contrast", _high_contrast)
+	material = mat
+
+func _average(r: Rect2i) -> Color:
+	var sum := Vector3.ZERO
+	for y in range(r.position.y, r.end.y, 4):
+		for x in range(r.position.x, r.end.x, 4):
+			var c := _tiles.get_pixel(x, y)
+			sum += Vector3(c.r, c.g, c.b)
+	sum /= float(r.size.x * r.size.y) / 16.0
+	return Color(sum.x, sum.y, sum.z)
+
 func set_accessibility_settings(settings: Dictionary) -> void:
-	var hc := bool(settings.get("high_contrast", false))
-	if hc != _high_contrast:
-		_high_contrast = hc
-		_repaint_all()
+	_reduced_motion = bool(settings.get("reduced_motion", false))
+	_high_contrast = bool(settings.get("high_contrast", false))
+	if material is ShaderMaterial:
+		(material as ShaderMaterial).set_shader_parameter("high_contrast", _high_contrast)
 
 # ---------------------------------------------------------------- queries --
 
@@ -79,24 +120,77 @@ func solid_at(x: int, y: int) -> bool:
 
 func is_diggable(x: int, y: int) -> bool:
 	var m := material_at(x, y)
-	return m == STONE or m == BONE or m == CRUMBLE
+	return m != AIR and m != STEEL
+
+func color_at(x: int, y: int, m: int) -> Color:
+	if m == BONE:
+		return Pal.GOLD if (x + y) % 3 else Pal.GOLD_LIGHT
+	var tile := 0
+	match m:
+		ROCK: tile = 1
+		STEEL: tile = 2
+		CRUMBLE: tile = 3
+	return _tiles.get_pixel(tile * 64 + posmod(x, 64), posmod(y, 64)) if _tiles != null else Color.GRAY
 
 # ---------------------------------------------------------------- editing --
 
+func _take(x: int, y: int) -> int:
+	if x < 0 or y < 0 or x >= width or y >= height:
+		return 0
+	var i := y * width + x
+	var m := mask[i]
+	if m == AIR or m == STEEL:
+		return 0
+	mask[i] = AIR
+	_removed.append(i)
+	_removed.append(m)
+	_dirty = true
+	return 1
+
 func carve_row(x0: int, x1: int, y: int) -> int:
 	# Removes diggable pixels on one row. Returns how many were removed.
-	if y < 0 or y >= height:
-		return 0
 	var n := 0
-	for x in range(maxi(0, x0), mini(width, x1 + 1)):
-		var i := y * width + x
-		var m := mask[i]
-		if m == STONE or m == BONE or m == CRUMBLE:
-			mask[i] = AIR
-			n += 1
-	if n > 0:
-		_mark_dirty(Rect2i(x0 - 1, y - 1, x1 - x0 + 3, Painter.DEPTH_CAP + 3))
+	for x in range(x0, x1 + 1):
+		n += _take(x, y)
 	return n
+
+func carve_column(x: int, y0: int, y1: int) -> int:
+	var n := 0
+	for y in range(y0, y1 + 1):
+		n += _take(x, y)
+	return n
+
+# A blast crater: a disc with a fixed, chipped rim. Same shape every time, so
+# the preview can promise exactly what will go.
+static func blast_half_width(dy: int, radius: int) -> int:
+	if absi(dy) > radius:
+		return -1
+	var base := sqrt(float(radius * radius - dy * dy))
+	var chip: int = [0, 2, 0, 1, 3, 0, 1, 0, 2, 1][posmod(dy * 7 + 3, 10)]
+	return maxi(0, int(base) - chip)
+
+func carve_disc(cx: int, cy: int, radius: int) -> int:
+	var n := 0
+	for dy in range(-radius, radius + 1):
+		var half := blast_half_width(dy, radius)
+		for x in range(cx - half, cx + half + 1):
+			n += _take(x, cy + dy)
+	return n
+
+# Hands the pixels removed since the last call to whoever draws debris.
+func flush_debris(origin: Vector2, force: float) -> void:
+	if _removed.is_empty():
+		return
+	var points := PackedVector2Array()
+	var colors := PackedColorArray()
+	for k in range(0, _removed.size(), 2):
+		var i := _removed[k]
+		var x := i % width
+		var y := i / width
+		points.append(Vector2(x, y))
+		colors.append(color_at(x, y, _removed[k + 1]))
+	_removed.clear()
+	pixels_removed.emit(points, colors, origin, force)
 
 func add_brick(x0: int, x1: int, y0: int, y1: int) -> int:
 	# Fills air only, so bricks never overwrite existing terrain.
@@ -108,25 +202,68 @@ func add_brick(x0: int, x1: int, y0: int, y1: int) -> int:
 				mask[i] = BONE
 				n += 1
 	if n > 0:
-		_mark_dirty(Rect2i(mini(x0, x1) - 1, y0 - 1, absi(x1 - x0) + 3, Painter.DEPTH_CAP + 4))
+		_dirty = true
 	return n
-
-func _mark_dirty(r: Rect2i) -> void:
-	_dirty = r if _dirty.size == Vector2i.ZERO else _dirty.merge(r)
 
 func _process(delta: float) -> void:
 	_time += delta
-	if _dirty.size != Vector2i.ZERO:
-		Painter.repaint_region(image, mask, width, height, _dirty, biome, _high_contrast)
-		texture.update(image)
-		_dirty = Rect2i()
+	_removed.clear()
+	if _dirty:
+		texture.update(_mask_image())
+		_dirty = false
 		revision += 1
-	var warning := false
+	_light_timer -= delta
+	if _light_timer <= 0.0:
+		_light_timer = 0.033
+		_update_lights()
+
+func _update_lights() -> void:
+	if not (material is ShaderMaterial):
+		return
+	var positions := PackedVector4Array()
+	var colors := PackedColorArray()
+	for s in light_sources:
+		if not is_instance_valid(s):
+			continue
+		for l in s.get("lights"):
+			if positions.size() >= MAX_LIGHTS or l.get("glow_only", false):
+				continue
+			var p: Vector2 = l["pos"]
+			var strength: float = l.get("strength", 0.6)
+			if l.get("flicker", false) and not _reduced_motion:
+				strength *= 0.88 + 0.12 * sin(_time * 9.0 + p.x) * sin(_time * 6.1 + p.y)
+			positions.append(Vector4(p.x, p.y, float(l["radius"]) * 1.15, strength))
+			colors.append(l["color"])
+	var n := positions.size()
+	while positions.size() < MAX_LIGHTS:
+		positions.append(Vector4.ZERO)
+		colors.append(Color.BLACK)
+	var mat := material as ShaderMaterial
+	mat.set_shader_parameter("light_count", n)
+	mat.set_shader_parameter("lights", positions)
+	mat.set_shader_parameter("light_colors", colors)
+	mat.set_shader_parameter("beat", Music.pulse(1.0, 0.0, 4.0))
+	mat.set_shader_parameter("beat_side", int(Music.beat()) & 1)
+	mat.set_shader_parameter("ember", _crumble_heat())
+
+func _crumble_heat() -> float:
+	var worst := 0.0
 	for r in crumble_regions:
 		if int(r["fuse"]) >= 0 and not r["done"]:
-			warning = true
-	if warning:
-		queue_redraw()
+			worst = maxf(worst, 1.0 - clampf(float(r["fuse"]) / float(CRUMBLE_FUSE_TICKS), 0.0, 1.0) + 0.15)
+	return worst * (0.55 + 0.45 * sin(_time * lerpf(4.0, 20.0, minf(worst, 1.0))))
+
+# --------------------------------------------------------------- rewind --
+
+func snapshot() -> Dictionary:
+	# Packed arrays are copy-on-write, so an untouched mask costs nothing.
+	return {"mask": mask.duplicate(), "crumble": crumble_regions.duplicate(true)}
+
+func restore(snap: Dictionary) -> void:
+	mask = (snap["mask"] as PackedByteArray).duplicate()
+	crumble_regions.assign((snap["crumble"] as Array).duplicate(true))
+	_removed.clear()
+	_dirty = true
 
 # --------------------------------------------------------------- crumble --
 
@@ -158,26 +295,10 @@ func _collapse(r: Dictionary) -> void:
 	for y in range(rc.position.y, rc.end.y):
 		for x in range(rc.position.x, rc.end.x):
 			if material_at(x, y) == CRUMBLE:
-				mask[y * width + x] = AIR
-	_mark_dirty(rc.grow(2))
-	var pal: Dictionary = preload("res://scripts/art/palette.gd").biome(biome)
-	crumbled.emit(rc, (pal["crumble"] as Array)[0])
-	sfx_requested.emit("digger_crack", Vector2(rc.get_center()))
-	queue_redraw()
+				_take(x, y)
+	flush_debris(Vector2(rc.get_center()), 20.0)
+	crumbled.emit(rc, Color.WHITE)
+	sfx_requested.emit("collapse", Vector2(rc.get_center()))
 
 func _draw() -> void:
 	draw_texture(texture, Vector2.ZERO)
-	for r in crumble_regions:
-		var fuse := int(r["fuse"])
-		if r["done"] or fuse < 0:
-			continue
-		var rc: Rect2i = r["rect"]
-		# A slow ember glow along the cracks, speeding up as the fuse burns down.
-		var urgency := 1.0 - clampf(float(fuse) / float(CRUMBLE_FUSE_TICKS), 0.0, 1.0)
-		var pulse := 0.5 + 0.5 * sin(_time * lerpf(4.0, 22.0, urgency))
-		var col := Color(1.0, 0.45, 0.2, (0.08 + 0.22 * urgency) * pulse)
-		draw_rect(Rect2(rc.position.x, rc.position.y, rc.size.x, 2), col)
-		if fuse < CRUMBLE_WARN_TICKS:
-			for i in 3:
-				var px := rc.position.x + int(fposmod(_time * 53.0 + i * 17.0, float(rc.size.x)))
-				draw_rect(Rect2(px, rc.position.y + 2 + int(fposmod(_time * 30.0 + i * 5.0, 12.0)), 1, 1), Color(0.8, 0.7, 0.6, 0.8))

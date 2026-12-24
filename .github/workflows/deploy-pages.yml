@@ -20,17 +20,24 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Godot
         uses: chickensoft-games/setup-godot@v2
         with:
-          version: 4.6.2
+          version: 4.8.0
           use-dotnet: false
           include-templates: true
 
-      - name: Run Godot smoke test
-        run: godot --headless --path . --quit
+      - name: Import assets
+        run: godot --headless --path . --import
+
+      - name: Run checks
+        run: |
+          python3 scripts/tools/headless_feature_checks.py
+          godot --headless --path . -s tests/mechanics_check.gd
+          godot --headless --path . -s tests/campaign_smoke_check.gd
+          godot --headless --path . -s tests/level_solutions_check.gd
 
       - name: Export Web
         run: |
@@ -41,7 +48,7 @@ jobs:
         run: python3 tools/prepare_social.py builds/web
 
       - name: Upload Pages artifact
-        uses: actions/upload-pages-artifact@v3
+        uses: actions/upload-pages-artifact@v5
         with:
           path: builds/web
 
@@ -55,4 +62,4 @@ jobs:
     steps:
       - name: Deploy
         id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5

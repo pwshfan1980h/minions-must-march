@@ -355,3 +355,12 @@ Start implementation with **Level 1: Bridge School** only. Build it crude, test 
 - Added fresh paper designs for **Bone Basement Shortcut**, **Down to the Uplight**, and **Two-Scoop Soup Gap** under `levels/drafts/`.
 - Expanded the design docs with Digger v0 candidate rules and a **Holy Uplight Draft** rescue/movement zone: a warm upward current that pairs with digging down and contrasts the downward-pulling Styx.
 - Verification: Builder activation smoke test passed; local visual screenshot `tmp/ui-upgrade.png` confirmed the HUD is readable and no longer covers the gap/playfield.
+
+## 2026-12-23 - The long march: 24 chambers, six places, everything on the beat
+
+- Campaign remade: 24 chambers in six places, four new skills (Tunnel, Mine, Climb, Blast), uplights, jaws, double hatches, stars and region unlocks. New saves use their own section; old 12-chamber results stay in the file untouched.
+- The crowd marches to the music: 10 px per beat, spawns, pick strikes and footsteps on the grid, one song per chamber. **This deliberately reverses the 2026-05-22 decision against a beat conductor and a music loop.** The sim stays deterministic and can run without audio; the music only nudges its clock.
+- Terrain is a one-byte-per-pixel mask painted by a shader. Debris is made of the pixels that were actually removed. Rewind restores crowd and ground exactly.
+- Title screen carries no words but its menu; the name stays in the window and browser title.
+- Upgraded to Godot 4.8 and current GitHub Actions.
+- Removed: the old generated and imported sounds, their generator and check, and the level-preview exporter.
